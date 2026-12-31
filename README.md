@@ -73,4 +73,25 @@ own. The host maps [`ActionOutcome`] onto its model wire format — text into
 the tool message, `ImageData::to_data_url()` into an `image_url` part for
 vision models.
 
+## C-ABI shared library (`cdylib`) & OpenSky integration
+
+Building the crate (`cargo build --release`) also produces a C-ABI shared
+library (`target/release/libdex_computer_use.dylib` on macOS) declared in
+[`include/dex_computer_use.h`](include/dex_computer_use.h) and implemented in
+[`src/ffi.rs`](src/ffi.rs).
+
+Non-Rust hosts (such as [OpenSky](https://github.com/saadkamal/opensky) via
+`koffi`) can load `libdex_computer_use.dylib` directly with zero extra native
+dependencies:
+
+- **Stateful SDK handle API**: `dex_cu_create`, `dex_cu_start`,
+  `dex_cu_shutdown`, `dex_cu_health_json`, `dex_cu_tool_schema_json`,
+  `dex_cu_execute_json`, `dex_cu_screenshot_jpeg`, `dex_cu_destroy`.
+- **Direct macOS primitives**: `dex_cu_mac_typing`, `dex_cu_mac_pressing`,
+  `dex_cu_mac_clicks`, `dex_cu_mac_strokes`, `dex_cu_mac_move`,
+  `dex_cu_mac_click`, `dex_cu_mac_scroll`, `dex_cu_mac_key_raw`,
+  `dex_cu_mac_type_utf16`, `dex_cu_mac_display_bounds`,
+  `dex_cu_mac_cursor_position`, `dex_cu_mac_capture_display_jpeg`,
+  `dex_cu_mac_capture_region_png`, `dex_cu_mac_front_app_json`.
+
 License: MIT OR Apache-2.0
