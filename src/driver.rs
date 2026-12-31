@@ -297,7 +297,7 @@ impl RawFrame {
 
 /// Nearest-neighbor downscale of an RGBA frame (dependency-free — the model
 /// needs structure, not filtered pixels).
-fn downscale(raw: &RawFrame, max_longest: u32) -> RawFrame {
+pub(crate) fn downscale(raw: &RawFrame, max_longest: u32) -> RawFrame {
     let longest = raw.width.max(raw.height);
     if longest <= max_longest {
         return raw.clone_rgba();
@@ -322,7 +322,7 @@ fn downscale(raw: &RawFrame, max_longest: u32) -> RawFrame {
 /// stepping dimensions down until it fits. This is the single choke point
 /// that keeps image payloads bounded.
 #[cfg(target_os = "macos")]
-fn encode_model_facing(raw: &RawFrame, max_width: u32, quality: f32, max_bytes: usize) -> ImageData {
+pub(crate) fn encode_model_facing(raw: &RawFrame, max_width: u32, quality: f32, max_bytes: usize) -> ImageData {
     let orig_w = raw.width;
     let mut view = downscale(raw, max_width);
     loop {

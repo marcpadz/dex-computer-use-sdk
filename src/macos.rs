@@ -45,14 +45,19 @@ enum CGEventType {
     KeyDown = 10,
     KeyUp = 11,
     ScrollWheel = 22,
+    OtherMouseDown = 25,
+    OtherMouseUp = 26,
 }
 
 const K_CG_HID_EVENT_TAP: u32 = 0;
+const K_CG_SESSION_EVENT_TAP: u32 = 1;
 const K_CG_EVENT_SOURCE_STATE_HID_SYSTEM_STATE: i32 = 1;
+const K_CG_MOUSE_EVENT_CLICK_STATE: u32 = 1;
 
 extern "C" {
     // Displays & capture
     fn CGMainDisplayID() -> u32;
+    fn CGDisplayBounds(display_id: u32) -> CGRect;
     fn CGDisplayCreateImage(display_id: u32) -> CGImageRef;
     fn CGWindowListCreateImage(bounds: CGRect, list_option: u32, window_id: u32, image_option: u32) -> CGImageRef;
     fn CGImageGetWidth(image: CGImageRef) -> usize;
@@ -63,19 +68,38 @@ extern "C" {
     fn CFDataGetBytePtr(data: *const c_void) -> *const u8;
     fn CFRelease(cf: CFTypeRef);
 
-    // ImageIO (JPEG encode to memory)
+    // ImageIO (JPEG/PNG encode to memory)
+    static kCGImageDestinationLossyCompressionQuality: CFTypeRef;
+    static kCFTypeDictionaryKeyCallBacks: c_void;
+    static kCFTypeDictionaryValueCallBacks: c_void;
+    fn CFNumberCreate(allocator: CFTypeRef, the_type: i32, value_ptr: *const c_void) -> CFTypeRef;
+    fn CFDictionaryCreate(
+        allocator: CFTypeRef,
+        keys: *const CFTypeRef,
+        values: *const CFTypeRef,
+        num_values: isize,
+        key_callbacks: *const c_void,
+        value_callbacks: *const c_void,
+    ) -> CFTypeRef;
     fn CGImageDestinationCreateWithData(data: *mut c_void, uti: CFTypeRef, count: usize, options: CFTypeRef) -> *mut c_void;
     fn CGImageDestinationAddImage(dest: *mut c_void, image: CGImageRef, props: CFTypeRef);
     fn CGImageDestinationFinalize(dest: *mut c_void) -> bool;
     fn CFDataCreateMutable(allocator: CFTypeRef, capacity: isize) -> *mut c_void;
 
     // Events
+    fn CGEventCreate(source: CGEventSourceRef) -> CGEventRef;
+    fn CGEventGetLocation(event: CGEventRef) -> CGPoint;
     fn CGEventCreateMouseEvent(source: CGEventSourceRef, t: CGEventType, at: CGPoint, button: u32) -> CGEventRef;
     fn CGEventCreateKeyboardEvent(source: CGEventSourceRef, key: u16, down: bool) -> CGEventRef;
-    fn CGEventCreateScrollWheelEvent(source: CGEventSourceRef, units: u32, wheel_count: u32, w1: i32, w2: i32, w3: i32) -> CGEventRef;
+    fn CGEventCreateScrollWheelEvent(source: CGEventSourceRef, units: u32, wheel_count: u32, w1: i32, ...) -> CGEventRef;
+    fn CGEventSetFlags(event: CGEventRef, flags: u64);
+    fn CGEventSetIntegerValueField(event: CGEventRef, field: u32, value: i64);
     fn CGEventPost(tap: u32, event: CGEventRef);
     fn CGEventSourceCreate(state_id: i32) -> CGEventSourceRef;
     fn CGEventKeyboardSetUnicodeString(event: CGEventRef, len: usize, s: *const u16);
+    fn CGEventSourceSecondsSinceLastEventType(state_id: i32, event_type: u32) -> f64;
+    fn CGEventSourceButtonState(state_id: i32, button: u32) -> bool;
+    fn CGEventSourceCounterForEventType(state_id: i32, event_type: u32) -> u32;
 
     // TCC preflight
     fn CGPreflightScreenCaptureAccess() -> bool;
@@ -142,10 +166,7 @@ fn image_to_rgba(image: CGImageRef) -> Result<(Vec<u8>, u32, u32), Error> {
     Ok((rgba, w, h))
 }
 
-/// Encode an RGBA buffer to JPEG via ImageIO (rebuild a CGImage, then
-/// CGImageDestination → in-memory CFMutableData). Dependency-free — the
-/// driver calls this for every model-facing frame.
-pub(crate) fn encode_rgba_jpeg(rgba: &[u8], w: u32, h: u32, _quality: f32) -> Result<Vec<u8>, Error> {
+fn encode_rgba_with_uti(rgba: &[u8], w: u32, h: u32, uti: &str, quality: Option<f32>) -> Result<Vec<u8>, Error> {
     extern "C" {
         fn CGDataProviderCreateWithData(info: *mut c_void, data: *const c_void, size: usize, release: *const c_void) -> *mut c_void;
         fn CGImageCreate(
@@ -161,7 +182,8 @@ pub(crate) fn encode_rgba_jpeg(rgba: &[u8], w: u32, h: u32, _quality: f32) -> Re
     if provider.is_null() {
         return Err(Error::Driver("CGDataProviderCreateWithData failed".into()));
     }
-    let srgb = unsafe { CGColorSpaceCreateWithName(cfstr("kCGColorSpaceSRGB")) };
+    let srgb_name = cfstr("kCGColorSpaceSRGB");
+    let srgb = unsafe { CGColorSpaceCreateWithName(srgb_name) };
     let cg = unsafe {
         CGImageCreate(
             w as usize, h as usize, 8, 32, (w * 4) as usize, srgb,
@@ -171,7 +193,8 @@ pub(crate) fn encode_rgba_jpeg(rgba: &[u8], w: u32, h: u32, _quality: f32) -> Re
     };
     unsafe {
         CFRelease(provider);
-        if !srgb.is_null() { CFRelease(srgb) };
+        if !srgb.is_null() { CFRelease(srgb); }
+        CFRelease(srgb_name);
     }
     if cg.is_null() {
         return Err(Error::Driver("CGImageCreate failed".into()));
@@ -181,14 +204,41 @@ pub(crate) fn encode_rgba_jpeg(rgba: &[u8], w: u32, h: u32, _quality: f32) -> Re
         unsafe { CFRelease(cg) };
         return Err(Error::Driver("CFDataCreateMutable failed".into()));
     }
-    let dest = unsafe { CGImageDestinationCreateWithData(mutable, cfstr("public.jpeg"), 1, std::ptr::null()) };
+    let cf_uti = cfstr(uti);
+    let dest = unsafe { CGImageDestinationCreateWithData(mutable, cf_uti, 1, std::ptr::null()) };
+    unsafe { CFRelease(cf_uti) };
     if dest.is_null() {
         unsafe { CFRelease(mutable); CFRelease(cg) };
         return Err(Error::Driver("CGImageDestinationCreateWithData failed".into()));
     }
+    let (props, cf_num) = if let Some(q) = quality {
+        let q_f64 = (q as f64).clamp(0.05, 1.0);
+        // kCFNumberFloat64Type = 6
+        let num = unsafe { CFNumberCreate(std::ptr::null(), 6, &q_f64 as *const f64 as *const c_void) };
+        let key = unsafe { kCGImageDestinationLossyCompressionQuality };
+        if !num.is_null() && !key.is_null() {
+            let dict = unsafe {
+                CFDictionaryCreate(
+                    std::ptr::null(),
+                    &key,
+                    &num,
+                    1,
+                    &kCFTypeDictionaryKeyCallBacks,
+                    &kCFTypeDictionaryValueCallBacks,
+                )
+            };
+            (dict, num)
+        } else {
+            (std::ptr::null(), num)
+        }
+    } else {
+        (std::ptr::null(), std::ptr::null())
+    };
     unsafe {
-        CGImageDestinationAddImage(dest, cg, std::ptr::null());
+        CGImageDestinationAddImage(dest, cg, props);
         CGImageDestinationFinalize(dest);
+        if !props.is_null() { CFRelease(props); }
+        if !cf_num.is_null() { CFRelease(cf_num); }
         CFRelease(dest);
         CFRelease(cg);
     }
@@ -197,6 +247,195 @@ pub(crate) fn encode_rgba_jpeg(rgba: &[u8], w: u32, h: u32, _quality: f32) -> Re
     let out = unsafe { std::slice::from_raw_parts(ptr, len) }.to_vec();
     unsafe { CFRelease(mutable) };
     Ok(out)
+}
+
+/// Encode an RGBA buffer to JPEG via ImageIO (rebuild a CGImage, then
+/// CGImageDestination → in-memory CFMutableData). Dependency-free — the
+/// driver calls this for every model-facing frame.
+pub(crate) fn encode_rgba_jpeg(rgba: &[u8], w: u32, h: u32, quality: f32) -> Result<Vec<u8>, Error> {
+    encode_rgba_with_uti(rgba, w, h, "public.jpeg", Some(quality))
+}
+
+/// Encode an RGBA buffer to PNG via ImageIO.
+pub(crate) fn encode_rgba_png(rgba: &[u8], w: u32, h: u32) -> Result<Vec<u8>, Error> {
+    encode_rgba_with_uti(rgba, w, h, "public.png", None)
+}
+
+/* ── direct macOS primitives (shared by Platform & C-ABI FFI) ──────────── */
+
+pub fn accessibility_trusted() -> bool {
+    unsafe { AXIsProcessTrusted() }
+}
+
+pub fn screen_recording_trusted() -> bool {
+    unsafe { CGPreflightScreenCaptureAccess() }
+}
+
+/// True if a hardware keyboard event arrived within the last 32 ms.
+pub fn typing() -> bool {
+    unsafe { CGEventSourceSecondsSinceLastEventType(K_CG_EVENT_SOURCE_STATE_HID_SYSTEM_STATE, 10) < 0.032 }
+}
+
+/// True if any mouse button (left, right, middle) is currently held.
+pub fn pressing() -> bool {
+    unsafe { (0u32..=2).any(|btn| CGEventSourceButtonState(K_CG_EVENT_SOURCE_STATE_HID_SYSTEM_STATE, btn)) }
+}
+
+/// Cumulative hardware mouse-down counter (left, right, other).
+pub fn clicks() -> u32 {
+    unsafe {
+        [1u32, 3, 25]
+            .into_iter()
+            .map(|ty| CGEventSourceCounterForEventType(K_CG_EVENT_SOURCE_STATE_HID_SYSTEM_STATE, ty))
+            .fold(0u32, |acc, v| acc.wrapping_add(v))
+    }
+}
+
+/// Cumulative hardware key-down counter (excludes session-tap synthetic typing).
+pub fn strokes() -> u32 {
+    unsafe { CGEventSourceCounterForEventType(K_CG_EVENT_SOURCE_STATE_HID_SYSTEM_STATE, 10) }
+}
+
+fn emit_event(event: CGEventRef, tap: u32) -> Result<(), Error> {
+    if event.is_null() {
+        return Err(Error::Driver("CGEvent creation failed".into()));
+    }
+    unsafe {
+        CGEventPost(tap, event);
+        CFRelease(event);
+    }
+    Ok(())
+}
+
+pub fn move_cursor(x: f64, y: f64) -> Result<(), Error> {
+    let e = unsafe { CGEventCreateMouseEvent(std::ptr::null(), CGEventType::MouseMoved, CGPoint { x, y }, 0) };
+    emit_event(e, K_CG_HID_EVENT_TAP)
+}
+
+pub fn click_at(x: f64, y: f64, button: MouseButton, count: u32) -> Result<(), Error> {
+    let (down, up, btn) = match button {
+        MouseButton::Left => (CGEventType::LeftMouseDown, CGEventType::LeftMouseUp, 0u32),
+        MouseButton::Right => (CGEventType::RightMouseDown, CGEventType::RightMouseUp, 1u32),
+        MouseButton::Middle => (CGEventType::OtherMouseDown, CGEventType::OtherMouseUp, 2u32),
+    };
+    let at = CGPoint { x, y };
+    let n = count.max(1);
+    for i in 1..=n {
+        for ty in [down, up] {
+            let e = unsafe { CGEventCreateMouseEvent(std::ptr::null(), ty, at, btn) };
+            if e.is_null() {
+                return Err(Error::Driver("CGEventCreateMouseEvent failed".into()));
+            }
+            unsafe { CGEventSetIntegerValueField(e, K_CG_MOUSE_EVENT_CLICK_STATE, i as i64) };
+            emit_event(e, K_CG_HID_EVENT_TAP)?;
+        }
+    }
+    Ok(())
+}
+
+/// Pixel-unit vertical scroll matching CoreGraphics & OpenSky (`-dy`).
+pub fn scroll_wheel_pixels(dy: i32) -> Result<(), Error> {
+    // units = 0 (kCGScrollEventUnitPixel), wheel_count = 1, wheel1 = -dy
+    let e = unsafe { CGEventCreateScrollWheelEvent(std::ptr::null(), 0, 1, dy.saturating_neg()) };
+    emit_event(e, K_CG_HID_EVENT_TAP)
+}
+
+/// Post a raw macOS virtual key event with explicit keycode, down/up, and CGEventFlags.
+pub fn key_raw(keycode: u16, down: bool, flags: u64) -> Result<(), Error> {
+    let e = unsafe { CGEventCreateKeyboardEvent(std::ptr::null(), keycode, down) };
+    if e.is_null() {
+        return Err(Error::Driver("CGEventCreateKeyboardEvent failed".into()));
+    }
+    unsafe { CGEventSetFlags(e, flags) };
+    emit_event(e, K_CG_HID_EVENT_TAP)
+}
+
+/// Type one UTF-16 slice via `kCGSessionEventTap` (tap 1) with zero modifier flags,
+/// so hardware typing monitors (`CGEventSourceSecondsSinceLastEventType`) do not
+/// mistake synthetic text for user keyboard input.
+pub fn type_utf16_session(units: &[u16]) -> Result<(), Error> {
+    if units.is_empty() {
+        return Ok(());
+    }
+    for down in [true, false] {
+        let e = unsafe { CGEventCreateKeyboardEvent(std::ptr::null(), 0, down) };
+        if e.is_null() {
+            return Err(Error::Driver("CGEventCreateKeyboardEvent failed".into()));
+        }
+        unsafe {
+            CGEventSetFlags(e, 0);
+            CGEventKeyboardSetUnicodeString(e, units.len(), units.as_ptr());
+        }
+        emit_event(e, K_CG_SESSION_EVENT_TAP)?;
+    }
+    Ok(())
+}
+
+/// Main display bounds in CoreGraphics points `(x, y, width, height)`.
+pub fn main_display_bounds() -> (f64, f64, f64, f64) {
+    let r = unsafe { CGDisplayBounds(CGMainDisplayID()) };
+    (r.origin.x, r.origin.y, r.size.width, r.size.height)
+}
+
+/// Current pointer location in CoreGraphics points `(x, y)`.
+pub fn cursor_location() -> Result<(f64, f64), Error> {
+    let e = unsafe { CGEventCreate(std::ptr::null()) };
+    if e.is_null() {
+        return Err(Error::Driver("Cannot read the pointer.".into()));
+    }
+    let pt = unsafe {
+        let p = CGEventGetLocation(e);
+        CFRelease(e);
+        p
+    };
+    Ok((pt.x, pt.y))
+}
+
+/// Capture the main display, downscale to `max_longest`, and encode as JPEG
+/// bounded by `max_bytes`.
+pub fn capture_main_display_jpeg(max_longest: u32, quality: f32, max_bytes: usize) -> Result<Vec<u8>, Error> {
+    if !screen_recording_trusted() {
+        return Err(Error::permission(
+            "Screen Recording",
+            "System Settings → Privacy & Security → Screen Recording, then QUIT AND REOPEN the app",
+        ));
+    }
+    let image = unsafe { CGDisplayCreateImage(CGMainDisplayID()) };
+    if image.is_null() {
+        return Err(Error::Driver("screen capture failed (permission or display)".into()));
+    }
+    let (rgba, width, height) = image_to_rgba(image)?;
+    let raw = RawFrame { rgba, width, height, window_id: None };
+    let cap = if max_longest == 0 { 1440 } else { max_longest };
+    let q = if quality <= 0.0 { 0.78 } else { quality };
+    let limit = if max_bytes == 0 { 2 * 1024 * 1024 } else { max_bytes };
+    let encoded = crate::driver::encode_model_facing(&raw, cap, q, limit);
+    if encoded.bytes.is_empty() {
+        return Err(Error::Driver("JPEG encoding produced empty output".into()));
+    }
+    Ok(encoded.bytes)
+}
+
+/// Capture an on-screen rectangle in CoreGraphics global display points and
+/// encode it losslessly as PNG in memory (no temporary files or helper processes).
+pub fn capture_points_rect_png(x: f64, y: f64, width: f64, height: f64) -> Result<Vec<u8>, Error> {
+    if !screen_recording_trusted() {
+        return Err(Error::permission(
+            "Screen Recording",
+            "System Settings → Privacy & Security → Screen Recording, then QUIT AND REOPEN the app",
+        ));
+    }
+    let rect = CGRect {
+        origin: CGPoint { x, y },
+        size: CGSize { width: width.max(1.0), height: height.max(1.0) },
+    };
+    // kCGWindowListOptionOnScreenOnly = 1, kCGNullWindowID = 0, kCGWindowImageDefault = 0
+    let image = unsafe { CGWindowListCreateImage(rect, 1, 0, 0) };
+    if image.is_null() {
+        return Err(Error::Driver("region capture failed (permission or display)".into()));
+    }
+    let (rgba, w, h) = image_to_rgba(image)?;
+    encode_rgba_png(&rgba, w, h)
 }
 
 /* ── the platform backend ──────────────────────────────────────────────── */
@@ -211,11 +450,7 @@ impl MacOsPlatform {
     }
 
     fn post(event: CGEventRef) -> Result<(), Error> {
-        if event.is_null() {
-            return Err(Error::Driver("CGEvent creation failed".into()));
-        }
-        unsafe { CGEventPost(K_CG_HID_EVENT_TAP, event) };
-        Ok(())
+        emit_event(event, K_CG_HID_EVENT_TAP)
     }
 
     fn keycode_for(key: &str) -> Result<(u16, u64), Error> {
@@ -298,81 +533,57 @@ impl Platform for MacOsPlatform {
     }
 
     async fn click(&self, x: i32, y: i32, button: MouseButton, count: u32) -> Result<String, Error> {
-        let src = Self::event_source();
-        let (down, up, btn) = match button {
-            MouseButton::Left => (CGEventType::LeftMouseDown, CGEventType::LeftMouseUp, 0u32),
-            MouseButton::Right => (CGEventType::RightMouseDown, CGEventType::RightMouseUp, 1u32),
-            MouseButton::Middle => (CGEventType::LeftMouseDown, CGEventType::LeftMouseUp, 2u32),
-        };
-        let at = CGPoint { x: x as f64, y: y as f64 };
-        for _ in 0..count.max(1) {
-            let d = unsafe { CGEventCreateMouseEvent(src, down, at, btn) };
-            Self::post(d)?;
-            let u = unsafe { CGEventCreateMouseEvent(src, up, at, btn) };
-            Self::post(u)?;
-            if count > 1 { std::thread::sleep(std::time::Duration::from_millis(60)); }
-        }
+        click_at(x as f64, y as f64, button, count)?;
         Ok(format!("clicked ({x},{y}) {button:?}×{count}"))
     }
 
     async fn mouse_move(&self, x: i32, y: i32) -> Result<String, Error> {
-        let src = Self::event_source();
-        let e = unsafe { CGEventCreateMouseEvent(src, CGEventType::MouseMoved, CGPoint { x: x as f64, y: y as f64 }, 0) };
-        Self::post(e)?;
+        move_cursor(x as f64, y as f64)?;
         Ok(format!("moved to ({x},{y})"))
     }
 
     async fn type_text(&self, text: &str) -> Result<String, Error> {
-        let src = Self::event_source();
         for ch in text.chars() {
             let mut buf = [0u16; 2];
-            let len = ch.encode_utf16(&mut buf).len();
-            for down in [true, false] {
-                let e = unsafe { CGEventCreateKeyboardEvent(src, 0, down) };
-                if e.is_null() { continue; }
-                unsafe { CGEventKeyboardSetUnicodeString(e, len, buf.as_ptr()) };
-                Self::post(e)?;
-            }
+            let encoded = ch.encode_utf16(&mut buf);
+            type_utf16_session(encoded)?;
         }
         Ok(format!("typed {} chars", text.chars().count()))
     }
 
     async fn key(&self, key: &str, action: KeyAction) -> Result<String, Error> {
-        let src = Self::event_source();
-        let (code, _flags) = Self::keycode_for(key)?;
+        let (code, flags) = Self::keycode_for(key)?;
         let (down, up) = match action {
             KeyAction::Press => (true, true),
             KeyAction::Down => (true, false),
             KeyAction::Up => (false, true),
         };
-        if down { let e = unsafe { CGEventCreateKeyboardEvent(src, code, true) }; Self::post(e)?; }
-        if up { let e = unsafe { CGEventCreateKeyboardEvent(src, code, false) }; Self::post(e)?; }
+        if down { key_raw(code, true, flags)?; }
+        if up { key_raw(code, false, flags)?; }
         Ok(format!("key {key} {action:?}"))
     }
 
     async fn scroll(&self, x: i32, y: i32, dx: i32, dy: i32) -> Result<String, Error> {
         let _ = self.mouse_move(x, y).await;
-        let src = Self::event_source();
-        let e = unsafe { CGEventCreateScrollWheelEvent(src, 1, 2, dy, dx, 0) };
+        let e = unsafe { CGEventCreateScrollWheelEvent(std::ptr::null(), 1, 2, dy, dx as libc::c_int) };
         Self::post(e)?;
         Ok(format!("scrolled ({dx},{dy}) at ({x},{y})"))
     }
 
     async fn drag(&self, x1: i32, y1: i32, x2: i32, y2: i32, steps: u32) -> Result<String, Error> {
-        let src = Self::event_source();
         let start = CGPoint { x: x1 as f64, y: y1 as f64 };
-        let d = unsafe { CGEventCreateMouseEvent(src, CGEventType::LeftMouseDown, start, 0) };
+        let d = unsafe { CGEventCreateMouseEvent(std::ptr::null(), CGEventType::LeftMouseDown, start, 0) };
         Self::post(d)?;
         let n = steps.max(2);
         for i in 1..=n {
             let t = i as f64 / n as f64;
             let x = x1 as f64 + (x2 - x1) as f64 * t;
             let y = y1 as f64 + (y2 - y1) as f64 * t;
-            let m = unsafe { CGEventCreateMouseEvent(src, CGEventType::LeftMouseDragged, CGPoint { x, y }, 0) };
+            let m = unsafe { CGEventCreateMouseEvent(std::ptr::null(), CGEventType::LeftMouseDragged, CGPoint { x, y }, 0) };
             Self::post(m)?;
             std::thread::sleep(std::time::Duration::from_millis(8));
         }
-        let u = unsafe { CGEventCreateMouseEvent(src, CGEventType::LeftMouseUp, CGPoint { x: x2 as f64, y: y2 as f64 }, 0) };
+        let u = unsafe { CGEventCreateMouseEvent(std::ptr::null(), CGEventType::LeftMouseUp, CGPoint { x: x2 as f64, y: y2 as f64 }, 0) };
         Self::post(u)?;
         Ok(format!("dragged ({x1},{y1})→({x2},{y2})"))
     }
@@ -452,9 +663,10 @@ impl Platform for MacOsPlatform {
         }
         let provider = unsafe { CGDataProviderCreateWithData(std::ptr::null_mut(), rgba.as_ptr() as *const c_void, rgba.len(), std::ptr::null()) };
         if provider.is_null() { return Err(Error::Driver("ocr: provider create failed".into())); }
-        let srgb = unsafe { CGColorSpaceCreateWithName(cfstr("kCGColorSpaceSRGB")) };
+        let srgb_name = cfstr("kCGColorSpaceSRGB");
+        let srgb = unsafe { CGColorSpaceCreateWithName(srgb_name) };
         let cg = unsafe { CGImageCreate(w as usize, h as usize, 8, 32, (w * 4) as usize, srgb, 0x0002, provider, std::ptr::null(), false, 0) };
-        unsafe { CFRelease(provider); if !srgb.is_null() { CFRelease(srgb) } };
+        unsafe { CFRelease(provider); if !srgb.is_null() { CFRelease(srgb); } CFRelease(srgb_name); };
         if cg.is_null() { return Err(Error::Driver("ocr: CGImageCreate failed".into())); }
         let text = crate::macos_ocr::ocr_cgimage(cg).unwrap_or_default();
         unsafe { CFRelease(cg) };

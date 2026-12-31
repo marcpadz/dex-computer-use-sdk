@@ -9,12 +9,17 @@ repository = "https://github.com/marcpadz/dex-computer-use-sdk"
 keywords = ["computer-use", "agent", "automation", "macos", "gui"]
 categories = ["api-bindings", "os::macos-apis"]
 
+[lib]
+name = "dex_computer_use"
+crate-type = ["rlib", "cdylib"]
+
 # macOS is the shipping target. The backend uses raw `extern "C"` FFI against
 # ApplicationServices/CoreGraphics/ImageIO/Vision (no heavyweight objc crates)
 # so the SDK stays dependency-light and links cleanly into any Rust host.
 [features]
-default = ["macos"]
+default = ["macos", "ffi"]
 macos = []
+ffi = []
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }
@@ -24,7 +29,7 @@ thiserror = "2"
 tracing = "0.1"
 parking_lot = "0.12"
 base64 = "0.22"
-tokio = { version = "1", features = ["time"] }
+tokio = { version = "1", features = ["rt", "time"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 libc = "0.2"

@@ -44,6 +44,8 @@ pub mod action;
 pub mod config;
 pub mod driver;
 pub mod error;
+#[cfg(feature = "ffi")]
+pub mod ffi;
 pub mod lifecycle;
 pub mod result;
 mod schema;

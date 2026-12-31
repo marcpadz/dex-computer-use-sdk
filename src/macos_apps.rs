@@ -61,8 +61,8 @@ fn running_apps() -> Vec<(i64, String, String, id)> {
         let app = unsafe { msg1(apps, sel("objectAtIndex:"), i as id) };
         if app.is_null() { continue; }
         let pid: i64 = unsafe {
-            let f: unsafe extern "C" fn(id, SEL) -> i64 = std::mem::transmute(objc_msgSend as *const c_void);
-            f(app, sel("processIdentifier"))
+            let f: unsafe extern "C" fn(id, SEL) -> i32 = std::mem::transmute(objc_msgSend as *const c_void);
+            f(app, sel("processIdentifier")) as i64
         };
         let bundle = to_string(unsafe { msg0(app, sel("bundleIdentifier")) });
         let name = to_string(unsafe { msg0(app, sel("localizedName")) });
@@ -154,12 +154,37 @@ pub fn focused_app() -> Result<serde_json::Value, Error> {
         return Err(Error::Driver("no frontmost application".into()));
     }
     let pid: i64 = unsafe {
-        let f: unsafe extern "C" fn(id, SEL) -> i64 = std::mem::transmute(objc_msgSend as *const c_void);
-        f(app, sel("processIdentifier"))
+        let f: unsafe extern "C" fn(id, SEL) -> i32 = std::mem::transmute(objc_msgSend as *const c_void);
+        f(app, sel("processIdentifier")) as i64
     };
     Ok(serde_json::json!({
         "pid": pid,
         "bundle_id": to_string(unsafe { msg0(app, sel("bundleIdentifier")) }),
         "name": to_string(unsafe { msg0(app, sel("localizedName")) }),
+    }))
+}
+
+/// Frontmost application details in the shape OpenSky's `frontApp()` expects:
+/// `{ id, name, file, pid }`, or `None` if no frontmost app is reported.
+pub fn focused_app_detail() -> Option<serde_json::Value> {
+    let app = unsafe { msg0(workspace(), sel("frontmostApplication")) };
+    if app.is_null() {
+        return None;
+    }
+    let pid: i32 = unsafe {
+        let f: unsafe extern "C" fn(id, SEL) -> i32 = std::mem::transmute(objc_msgSend as *const c_void);
+        f(app, sel("processIdentifier"))
+    };
+    let bundle_url = unsafe { msg0(app, sel("bundleURL")) };
+    let file = if bundle_url.is_null() {
+        String::new()
+    } else {
+        to_string(unsafe { msg0(bundle_url, sel("lastPathComponent")) })
+    };
+    Some(serde_json::json!({
+        "id": to_string(unsafe { msg0(app, sel("bundleIdentifier")) }),
+        "name": to_string(unsafe { msg0(app, sel("localizedName")) }),
+        "file": file,
+        "pid": pid,
     }))
 }
